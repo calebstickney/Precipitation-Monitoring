@@ -9,9 +9,9 @@
 // Missing data: totals add up whatever is available. For every grid cell `miss` counts the files
 // (days / hour blocks) with no value there; the page marks those totals with an asterisk.
 
-import { readTiff, decodeGrib1, decodeGrib2, inflate, untar, isGzip } from "./decoders.js?v=7";
-import { Sampler, sameGrid, gridKey } from "./grid.js?v=7";
-import { makeBins, fmtDay, fmtLocal } from "./bins.js?v=7";
+import { readTiff, decodeGrib1, decodeGrib2, inflate, untar, isGzip } from "./decoders.js?v=8";
+import { Sampler, sameGrid, gridKey } from "./grid.js?v=8";
+import { makeBins, fmtDay, fmtLocal } from "./bins.js?v=8";
 
 export const S4_BASE = "https://water.noaa.gov/resources/downloads/precip/stageIV";
 export const MRMS_BASE = "https://noaa-mrms-pds.s3.amazonaws.com";
@@ -248,6 +248,17 @@ function gridFromTiff(t, region) {
   return sameGrid(g, REGIONS[region].grid) ? REGIONS[region].grid : g;
 }
 
+/** Cache a decoded Stage IV grid. A file posted without any data may be fixed by NWS later, so an
+ *  empty one is never kept for good: drop it from Cache Storage and re-check it like a recent file. */
+async function s4Put(key, url, v, recent) {
+  const g = cachePut(key, v, recent);
+  if (!g.valid) {
+    g.recent = true;
+    if (hasCacheApi) try { await (await caches.open(CACHE_NAME)).delete(url); } catch (_) { /* optional */ }
+  }
+  return g;
+}
+
 function cleanNeg(a) { for (let i = 0; i < a.length; i++) if (!(a[i] >= 0)) a[i] = NaN; return a; }
 
 async function s4Tif(d, fname, region) {
@@ -260,7 +271,7 @@ async function s4Tif(d, fname, region) {
     const bytes = await getBytes(s4Dir(d) + fname, { immutable: !recent, revalidate: recent });
     if (!bytes) return null;
     const t = await readTiff(bytes, [0, 1]);
-    return cachePut(key, { grid: gridFromTiff(t, region), obs: cleanNeg(t.bands[0]), normal: cleanNeg(t.bands[1]), src: "tif" }, recent);
+    return s4Put(key, s4Dir(d) + fname, { grid: gridFromTiff(t, region), obs: cleanNeg(t.bands[0]), normal: cleanNeg(t.bands[1]), src: "tif" }, recent);
   });
 }
 
@@ -270,7 +281,8 @@ async function s4Tar(d, region) {
   if (hit) return hit;
   return once(key, async () => {
     const recent = s4Recent(d);
-    const bytes = await getBytes(`${s4Dir(d)}ncep_stage_iv_source_files_${ymd(d)}.tar`, { immutable: !recent, revalidate: recent });
+    const url = `${s4Dir(d)}ncep_stage_iv_source_files_${ymd(d)}.tar`;
+    const bytes = await getBytes(url, { immutable: !recent, revalidate: recent });
     if (!bytes) return null;
     const member = untar(bytes).find((f) => new RegExp(`(^|/)${region}_\\d{8}_24h\\.grb2?(\\.gz)?$`).test(f.name));
     if (!member) return null;
@@ -281,7 +293,7 @@ async function s4Tar(d, region) {
     if (g.nx !== ref.width || g.ny !== ref.height) return null;
     const obs = g.values;
     for (let i = 0; i < obs.length; i++) obs[i] = obs[i] >= 0 && obs[i] < 9000 ? obs[i] / 25.4 : NaN;   // mm -> in
-    return cachePut(key, { grid: ref, obs, normal: null, src: "grib" }, recent);
+    return s4Put(key, url, { grid: ref, obs, normal: null, src: "grib" }, recent);
   });
 }
 
@@ -307,18 +319,20 @@ async function s4Day(d, region, preferTif) {
   return null;
 }
 
-/** One planned file, or null when it is missing, unreadable, or was posted without data. */
+/** One planned file, or null when it is missing, unreadable, or was posted without data.
+ *  pt.failed is set when the file exists but could not be downloaded or read. */
 async function s4LoadPart(pt, region, preferTif) {
   try {
     const g = pt.kind === "window" ? await s4Tif(pt.d, pt.fname, region) : await s4Day(pt.d, region, preferTif);
     if (g && pt.kind === "window" && !g.valid) emptyFiles.set(pt.fname, Date.now());
     return g && g.valid > 0 && sameGrid(g.grid, REGIONS[region].grid) ? g : null;
   } catch (_) {
+    pt.failed = true;
     return null;
   }
 }
 
-/** Grids for one planned part: [{g, label, file}]. If a pre-summed window file is missing or empty,
+/** Grids for one planned part: [{g, label, file, failed}]. If a pre-summed window file is missing or empty,
  *  its period is re-planned without it (e.g. yesterday's window + the single day), so one bad
  *  NWS file doesn't blank a whole multi-day total. */
 async function s4PartGrids(pt, region, preferTif) {
@@ -329,7 +343,7 @@ async function s4PartGrids(pt, region, preferTif) {
   // WHOLE period; rebuild it as (window ending the day before) + (newest day) so only that day is missing.
   const partialNewest = g && pt.kind === "window" && pt.d >= parseDay(await s4Latest(region)) &&
     g.valid < expectedValid(region) * 0.995;
-  if ((g && !partialNewest) || pt.kind !== "window") return [{ g, label: s4PartLabel(pt), file: file(g) }];
+  if ((g && !partialNewest) || pt.kind !== "window") return [{ g, label: s4PartLabel(pt), file: file(g), failed: !g && !!pt.failed }];
   emptyFiles.set(pt.fname, Date.now());
   emptyFiles.set(`windows:${isoDay(pt.d)}:${region}`, Date.now());
   const out = [];
@@ -347,6 +361,7 @@ class Accumulator {
     this.miss = new Uint16Array(N);
     this.parts = 0;
     this.missingParts = [];         // labels of whole files that are missing
+    this.failedParts = [];          // the subset that exists but failed to download
     this.hasNormals = withNormals;
   }
   add(g) {
@@ -359,7 +374,7 @@ class Accumulator {
       if (v >= 0) { obs[k] += v; if (nrm) nrm[k] += n[k]; } else miss[k]++;
     }
   }
-  missing(label) { this.parts++; this.missingParts.push(label); }
+  missing(label, failed) { this.parts++; this.missingParts.push(label); if (failed) this.failedParts.push(label); }
   finish() {
     const P = this.parts, gm = this.missingParts.length, obs = this.obs, miss = this.miss, nrm = this.hasNormals ? this.normal : null;
     let partialCells = 0;
@@ -374,9 +389,13 @@ class Accumulator {
 
 function missingWarnings(acc, done, unit) {
   const w = [];
-  if (acc.missingParts.length) {
-    const list = acc.missingParts.slice(0, 8).join("; ") + (acc.missingParts.length > 8 ? `; +${acc.missingParts.length - 8} more` : "");
-    w.push(`* Some ${unit} are missing from the archive or were posted without data, so totals include only the data available. Missing: ${list}.`);
+  const short = (a) => a.slice(0, 8).join("; ") + (a.length > 8 ? `; +${a.length - 8} more` : "");
+  if (acc.failedParts.length) {
+    w.push(`* Some files could not be downloaded, so totals are too low. Check the internet connection and press Refresh. Not loaded: ${short(acc.failedParts)}.`);
+  }
+  const absent = acc.missingParts.filter((l) => !acc.failedParts.includes(l));
+  if (absent.length) {
+    w.push(`* Some ${unit} are missing from the archive or were posted without data, so totals include only the data available. Missing: ${short(absent)}.`);
   }
   if (done.partialCells) w.push(`* At some locations a few ${unit} have no data (for example radar or gauge outages). Those totals are marked with *; click a location to see which ${unit}.`);
   return w;
@@ -402,17 +421,17 @@ export async function computeStage4(p, progress) {
   const files = [];
   await pool(parts, 6, async (pt, i) => {
     const pieces = await s4PartGrids(pt, p.region, preferTif);
-    for (const { g, label } of pieces) { if (g) acc.add(g); else acc.missing(label); }   // summed as it arrives: no long-range memory build-up
+    for (const { g, label, failed } of pieces) { if (g) acc.add(g); else acc.missing(label, failed); }   // summed as it arrives: no long-range memory build-up
     files[i] = pieces.map((x) => x.file);
     progress({ done: ++done, total: parts.length, message: `Downloaded ${done} of ${parts.length} file(s)` });
   });
-  if (acc.missingParts.length === acc.parts) throw new UserError("No Stage IV data was found for that range.");
+  if (acc.missingParts.length === acc.parts) throw new UserError(acc.failedParts.length ? "Could not download the Stage IV files. Check the internet connection and press Refresh." : "No Stage IV data was found for that range.");
   const r = acc.finish();
   const warnings = missingWarnings(acc, r, "days");
   if (skipNote && end >= latest) warnings.unshift(skipNote);
   if (end >= latest && (latestValid.get(p.region) || 0) < expectedValid(p.region) * 0.995) {
     warnings.unshift(`NWS's newest day (${fmtDay(latest)}) is still incomplete: some River Forecast Centers haven't reported yet. ` +
-      "Totals there include only the earlier days and are marked *. Press Refresh later to pick up the rest.");
+      (ndays > 1 ? "Totals there include only the earlier days and are marked *. " : "Those areas show no data. ") + "Press Refresh later to pick up the rest.");
   }
   if (!acc.hasNormals) warnings.push("Normals are unavailable for part of this range (archive GRIB files), so departure and % of normal are off.");
   return {
@@ -489,11 +508,11 @@ async function mrmsGrid(product, w, t) {
 
 /** Visit the files covering one planned MRMS part; a missing multi-hour file is replaced by shorter ones. */
 async function mrmsVisit(product, t, w, visit, onFile) {
-  let g = null;
-  try { g = await mrmsGrid(product, w, t); } catch (_) { g = null; }
+  let g = null, failed = false;
+  try { g = await mrmsGrid(product, w, t); } catch (_) { failed = true; }
   onFile && onFile();
   if (g) return visit(g, mrmsPartLabel(t, w), t, w);
-  if (w === 1) return visit(null, mrmsPartLabel(t, w), t, w);
+  if (w === 1) return visit(null, mrmsPartLabel(t, w), t, w, failed);
   const sub = mrmsPlan(new Date(+t - w * HOUR), t, MRMS_WINDOWS.filter((x) => x < w));
   for (const s of sub) await mrmsVisit(product, s.t, s.w, visit, onFile);
 }
@@ -510,14 +529,14 @@ export async function computeMrms(p, progress) {
   let acc = null, done = 0;
   const pendingMissing = [], used = [];
   for (const part of parts) {                    // sequential: each MRMS grid is ~100 MB in memory
-    await mrmsVisit(p.product, part.t, part.w, (g, label, t, w) => {
-      if (!g) { if (acc) acc.missing(label); else pendingMissing.push(label); return; }
-      if (!acc) { acc = new Accumulator(g.grid, false); pendingMissing.forEach((l) => acc.missing(l)); }
+    await mrmsVisit(p.product, part.t, part.w, (g, label, t, w, failed) => {
+      if (!g) { if (acc) acc.missing(label, failed); else pendingMissing.push([label, failed]); return; }
+      if (!acc) { acc = new Accumulator(g.grid, false); pendingMissing.forEach((x) => acc.missing(...x)); }
       acc.add(g);
       used.push(`${MRMS_PRODUCTS[p.product].dir(w)} ending ${t.toISOString().slice(0, 13).replace("T", " ")}Z`);
     }, () => progress({ done: ++done, total: Math.max(done, parts.length), message: `Downloaded ${done} file(s) of ${parts.length}+` }));
   }
-  if (!acc) throw new UserError("No MRMS data was found for that range.");
+  if (!acc) throw new UserError(pendingMissing.some((x) => x[1]) ? "Could not download the MRMS files. Check the internet connection and press Refresh." : "No MRMS data was found for that range.");
   const r = acc.finish();
   const z = (d) => d.toISOString().slice(5, 16).replace("T", " ");
   return {
@@ -548,7 +567,8 @@ export async function series(meta, points, areas, interval, progress) {
     if (!samplers.has(key)) samplers.set(key, new Sampler(g.grid, points, areas));
     return samplers.get(key);
   };
-  const take = (bi, g, label) => {
+  const take = (bi, g, label, failed) => {
+    if (failed) label += " (download failed)";
     const a = acc[bi];
     if (!g) { for (let j = 0; j < L; j++) a.m[j].push(label); return; }
     const s = sampler(g);
@@ -572,14 +592,14 @@ export async function series(meta, points, areas, interval, progress) {
     }
     total = jobs.length;
     await pool(jobs, 6, async ({ bi, pt }) => {
-      for (const { g, label } of await s4PartGrids(pt, meta.region, false)) take(bi, g, label);
+      for (const { g, label, failed } of await s4PartGrids(pt, meta.region, false)) take(bi, g, label, failed);
       tick();
     });
   } else {
     const plans = bins.map((b) => mrmsPlan(roundHour(new Date(b.start)), roundHour(new Date(b.end)), MRMS_WINDOWS));
     total = plans.reduce((a, p) => a + p.length, 0);
     for (let bi = 0; bi < bins.length; bi++) {        // sequential to bound memory
-      for (const part of plans[bi]) await mrmsVisit(meta.product_key, part.t, part.w, (g, label) => take(bi, g, label), tick);
+      for (const part of plans[bi]) await mrmsVisit(meta.product_key, part.t, part.w, (g, label, t, w, failed) => take(bi, g, label, failed), tick);
     }
   }
   // an area is "partly missing" in a file when fewer of its cells have data than in its best-covered file

@@ -68,6 +68,15 @@ export const gridKey = (g) => g.kind === "latlon"
 // ----------------------------------------------------------------- polygons
 const polysOf = (geom) => (geom.type === "Polygon" ? [geom.coordinates] : geom.coordinates);
 
+/** True for a Polygon/MultiPolygon whose rings are all usable lon/lat coordinates. */
+export function validAreaGeometry(geom) {
+  if (!geom || !["Polygon", "MultiPolygon"].includes(geom.type) || !Array.isArray(geom.coordinates)) return false;
+  const polys = polysOf(geom);
+  return polys.length > 0 && polys.every((rings) => Array.isArray(rings) && rings.length > 0 && rings.every((ring) =>
+    Array.isArray(ring) && ring.length >= 3 && ring.every((p) => Array.isArray(p) &&
+      Number.isFinite(p[0]) && Number.isFinite(p[1]) && Math.abs(p[0]) <= 360 && Math.abs(p[1]) <= 90)));
+}
+
 /** Area in km^2 on a sphere (holes subtracted). */
 export function polygonAreaKm2(geom) {
   const R = 6371.0088;

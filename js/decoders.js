@@ -150,7 +150,9 @@ export async function writeGeoTiff(width, height, data, geo, opts = {}) {
     strips.push(await deflate(new Uint8Array(buf.buffer)));
   }
   const entries = [];
-  const add = (tag, type, values) => entries.push({ tag, type, values });
+  // TIFF text is 7-bit ASCII: use plain hyphens for en/em dashes
+  const ascii = (s) => s.replace(/[\u2013\u2014]/g, "-").replace(/[^\x00-\x7f]/g, "?");
+  const add = (tag, type, values) => entries.push({ tag, type, values: type === 2 ? ascii(values) : values });
   add(256, 4, [width]);
   add(257, 4, [height]);
   add(258, 3, [32]);

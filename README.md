@@ -45,7 +45,8 @@ For example, "last 30 days" is a single NWS file, and 72 hours of MRMS is one fi
   after closing the page.
 - `data/locations.json` holds the **shared** list that everyone sees on every device. To change it,
   open **Backup & share locations → Export locations**, then replace `data/locations.json` in the
-  repository with the downloaded file.
+  repository with the downloaded file. Devices pick up added, moved, renamed and removed shared
+  locations the next time the page opens. A shared location renamed or deleted on a device stays that way there.
 - **Import locations** loads a locations file on another device.
 - The site is public, so keep personal locations out of `data/locations.json`. Import those from a
   private file on each device instead.
@@ -76,7 +77,7 @@ git push -u origin main
 
 **Updating:** edit or re-upload files and commit. GitHub Pages republishes within a minute or two.
 Browsers may keep the old version for up to 10 minutes. After changing any file in `css/` or `js/`,
-search-and-replace `?v=7` with the next number (`?v=8`, …) in `index.html` and all `js/*.js`
+search-and-replace `?v=8` with the next number (`?v=9`, …) in `index.html` and all `js/*.js`
 files. That makes everyone load the new copies together.
 
 ## Test locally
