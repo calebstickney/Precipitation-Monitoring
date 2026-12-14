@@ -2,11 +2,11 @@
 // All data work happens in js/worker.js; grids come back as Float32Arrays and are drawn here.
 import {
   cellIndex, gridBounds, legendFor, colorOf, autoScale, autoDepScale, areaStats, areaMask,
-  labelPoint, polygonAreaKm2, geoTagsFor, colRow, VAR_LABELS, areaHasPartial,
-} from "./grid.js?v=7";
-import { writeGeoTiff } from "./decoders.js?v=7";
-import { importAreas } from "./shapes.js?v=7";
-import { makeBins, intervalsFor, defaultInterval, INTERVAL_LABELS } from "./bins.js?v=7";
+  labelPoint, polygonAreaKm2, geoTagsFor, colRow, VAR_LABELS, areaHasPartial, validAreaGeometry,
+} from "./grid.js?v=8";
+import { writeGeoTiff } from "./decoders.js?v=8";
+import { importAreas } from "./shapes.js?v=8";
+import { makeBins, intervalsFor, defaultInterval, INTERVAL_LABELS } from "./bins.js?v=8";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (t) => new Promise((r) => setTimeout(r, t));
@@ -15,7 +15,7 @@ const rid = () => Math.random().toString(36).slice(2, 12);
 const HOUR = 3600000, DAY = 86400000;
 
 // ------------------------------------------------------------------ worker RPC
-const worker = new Worker(new URL("./worker.js?v=7", import.meta.url), { type: "module" });
+const worker = new Worker(new URL("./worker.js?v=8", import.meta.url), { type: "module" });
 const pending = new Map();
 let callSeq = 0;
 worker.onmessage = (ev) => {
@@ -26,13 +26,27 @@ worker.onmessage = (ev) => {
   pending.delete(id);
   if (error) p.reject(new Error(error)); else p.resolve(result);
 };
-worker.onerror = (e) => setStatus(`Background worker failed: ${e.message || "this browser may be too old"}`, true);
+worker.onerror = (e) => {
+  const msg = `Background worker failed: ${e.message || "this browser may be too old"}`;
+  for (const p of pending.values()) p.reject(new Error(msg));     // so nothing waits forever
+  pending.clear();
+  setStatus(msg, true);
+};
+/** Run an engine function in the worker. The returned promise has .cancel(), which stops the job. */
 function call(fn, args = [], onProgress) {
-  return new Promise((resolve, reject) => {
-    const id = ++callSeq;
+  const id = ++callSeq;
+  const promise = new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject, onProgress });
     worker.postMessage({ id, fn, args });
   });
+  promise.cancel = () => {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    worker.postMessage({ cancel: id });
+    p.reject(new Error("Cancelled"));
+  };
+  return promise;
 }
 
 // ------------------------------------------------------------------ preferences (this browser)
@@ -227,6 +241,7 @@ const localMidnight = (s) => { const [y, m, d] = s.split("-").map(Number); retur
 const MRMS_LOCAL_EARLIEST = "2020-10-15";
 
 // ------------------------------------------------------------------ source tabs + inputs
+let pickSeq = 0;                     // newest preset / region / day-setting choice; older ones still waiting on the network give way
 function setSource(src) {
   state.source = src;
   prefs.source = src; savePrefs();
@@ -274,11 +289,14 @@ function s4Preset(p) {
   const L_ = parseDate(latestDay);
   let start = L_;
   if (/^\d+$/.test(p)) start = addDays(L_, -(Number(p) - 1));
-  // NWS month / water-year / year-to-date totals start with the day ending 12Z on the 2nd
-  else if (p === "mtd") start = new Date(Date.UTC(L_.getUTCFullYear(), L_.getUTCMonth(), 2));
-  else if (p === "wytd") start = new Date(Date.UTC(L_.getUTCMonth() >= 9 ? L_.getUTCFullYear() : L_.getUTCFullYear() - 1, 9, 2));
-  else if (p === "ytd") start = new Date(Date.UTC(L_.getUTCFullYear(), 0, 2));
-  if (start > L_) start = L_;
+  else {
+    // NWS month / water-year / year-to-date totals start with the day ending 12Z on the 2nd, so the
+    // day ending on the 1st still belongs to the previous month (or water year, or year)
+    const ref = addDays(L_, -1), y = ref.getUTCFullYear(), m = ref.getUTCMonth();
+    if (p === "mtd") start = new Date(Date.UTC(y, m, 2));
+    else if (p === "wytd") start = new Date(Date.UTC(m >= 9 ? y : y - 1, 9, 2));
+    else if (p === "ytd") start = new Date(Date.UTC(y, 0, 2));
+  }
   $("s4-start").value = isoDate(start);
   $("s4-end").value = isoDate(L_);
   updateS4Note();
@@ -336,13 +354,19 @@ function applyPreset(source, p) {
   prefs.preset[source] = p; savePrefs();
 }
 
-$("s4-presets").addEventListener("click", (ev) => {
+$("s4-presets").addEventListener("click", async (ev) => {
   const b = ev.target.closest("button"); if (!b) return;
+  const seq = ++pickSeq;
+  // a page left open overnight must not treat yesterday as the latest day
+  try { await refreshS4Latest(); } catch (_) { /* use the last known day */ }
+  if (seq !== pickSeq || state.source !== "stage4") return;
   applyPreset("stage4", b.dataset.p); load();
 });
 $("mrms-presets").addEventListener("click", async (ev) => {
   const b = ev.target.closest("button"); if (!b) return;
+  const seq = ++pickSeq;
   try { await refreshMrmsLatest(); } catch (_) { return; }
+  if (seq !== pickSeq || state.source !== "mrms") return;
   applyPreset("mrms", b.dataset.p); load();
 });
 ["s4-start", "s4-end"].forEach((id) => $(id).addEventListener("change", () => { state.lastPreset = null; updateS4Note(); }));
@@ -350,8 +374,13 @@ $("mrms-presets").addEventListener("click", async (ev) => {
 $("s4-region").addEventListener("change", async () => {
   prefs.region = $("s4-region").value; savePrefs();
   state.fitted = false;
+  const seq = ++pickSeq;
   setStatus("Checking latest data…");
-  try { await refreshS4Latest(); applyPreset("stage4", "7"); setStatus(""); load(); } catch (e) { setStatus(e.message, true); }
+  try {
+    await refreshS4Latest();
+    if (seq !== pickSeq) return;
+    applyPreset("stage4", "7"); setStatus(""); load();
+  } catch (e) { if (seq === pickSeq) setStatus(e.message, true); }
 });
 $("mrms-product").addEventListener("change", () => { prefs.product = $("mrms-product").value; savePrefs(); refreshMrmsLatest().catch(() => {}); });
 
@@ -365,13 +394,15 @@ $("day-boundary").addEventListener("change", async () => {
   state.boundary = $("day-boundary").value;
   prefs.dayBoundary = state.boundary; savePrefs();
   applyBoundaryUi();
+  const seq = ++pickSeq;
   setStatus("Checking latest data…");
   try {
     await refreshS4Latest();
+    if (seq !== pickSeq) return;
     applyPreset("stage4", (state.lastPreset && state.lastPreset.source === "stage4" && state.lastPreset.p) || "7");
     setStatus("");
     load();
-  } catch (e) { setStatus(e.message, true); }
+  } catch (e) { if (seq === pickSeq) setStatus(e.message, true); }
 });
 
 // ------------------------------------------------------------------ results
@@ -407,33 +438,39 @@ function currentParams() {
   return { source: "mrms", product: $("mrms-product").value, start: new Date(s).toISOString(), end: new Date(e).toISOString() };
 }
 
-let loading = false;
+let loading = false, loadSeq = 0, loadCall = null, progressTimer = 0;
+/** Load the chosen range. A newer request replaces one still running, so the map always matches the inputs. */
 async function load() {
-  if (loading) return false;
-  if (state.source === "stage4" && state.boundary === "local") {
-    try { state.localLatest = new Date(await call("mrmsLatest", ["ms2"])); } catch (_) { /* keep the last known hour */ }
-  }
-  let params;
-  try { params = currentParams(); } catch (e) { setStatus(e.message, true); return false; }
+  const seq = ++loadSeq;
+  if (loadCall) { loadCall.cancel(); loadCall = null; }
   loading = true;
-  $("load").disabled = $("refresh").disabled = true;
+  $("refresh").disabled = true;
+  clearTimeout(progressTimer);
   $("progress").classList.remove("hidden");
   setProgress(0);
   setStatus("Starting…");
   try {
-    const raw = await call("accumulate", [params], (p) => { setProgress(p.total ? p.done / p.total : 0); setStatus(p.message); });
+    if (state.source === "stage4" && state.boundary === "local") {
+      try { state.localLatest = new Date(await call("mrmsLatest", ["ms2"])); } catch (_) { /* keep the last known hour */ }
+      if (seq !== loadSeq) return false;
+    }
+    loadCall = call("accumulate", [currentParams()], (p) => { setProgress(p.total ? p.done / p.total : 0); setStatus(p.message); });
+    const raw = await loadCall;
+    if (seq !== loadSeq) return false;
     setProgress(1);
     setStatus("");
     stepCache.clear();
     setMain(makeResult(raw));
     return true;
   } catch (e) {
-    setStatus(e.message, true);
+    if (seq === loadSeq) setStatus(e.message, true);
     return false;
   } finally {
-    loading = false;
-    $("load").disabled = $("refresh").disabled = false;
-    setTimeout(() => $("progress").classList.add("hidden"), 400);
+    if (seq === loadSeq) {
+      loading = false; loadCall = null;
+      $("refresh").disabled = false;
+      progressTimer = setTimeout(() => $("progress").classList.add("hidden"), 400);
+    }
   }
 }
 const setProgress = (f) => { $("progress").firstElementChild.style.width = `${Math.round(f * 100)}%`; };
@@ -442,10 +479,12 @@ $("load").addEventListener("click", () => load());
 // ------------------------------------------------------------------ refresh: new data + redraw everything on the map
 async function refresh() {
   if (loading) return;
+  const seq = pickSeq, source = state.source;
   refreshCtl.btn.classList.add("spin");
   try {
     await call("refresh");
     if (state.source === "stage4") await refreshS4Latest(); else await refreshMrmsLatest();
+    if (seq !== pickSeq || state.source !== source) return;      // something else was chosen meanwhile
     if (state.lastPreset && state.lastPreset.source === state.source) applyPreset(state.source, state.lastPreset.p);
     const ok = await load();
     baseLayer.redraw();
@@ -510,6 +549,7 @@ function effectiveScale() {
 function setDisplay(r) {
   state.display = r;
   for (const opt of $("var").options) opt.disabled = opt.value !== "obs" && !r.meta.has_normals;
+  $("var").value = effVar();                           // the menu always names what is on the map
   redrawLayer();
   refreshSavedValues();
   refreshSelection();
@@ -643,12 +683,14 @@ async function showStep(i) {
   }
 }
 
-function stopPlay() { state.playing = false; $("step-play").textContent = "▶"; }
+let playToken = 0;
+function stopPlay() { state.playing = false; playToken++; $("step-play").textContent = "▶"; }
 async function play() {
   if (state.playing) return stopPlay();
   state.playing = true;
+  const token = ++playToken;         // pausing and replaying quickly must not leave two loops running
   $("step-play").textContent = "⏸";
-  while (state.playing && state.stepMode) {
+  while (token === playToken && state.stepMode) {
     const next = state.stepIdx + 1;
     if (state.steps.length) getStep((next + 1) % state.steps.length).catch(() => {});   // prefetch
     await showStep(next);
@@ -662,6 +704,9 @@ $("step-slider").addEventListener("input", () => { stopPlay(); showStep(Number($
 
 // ------------------------------------------------------------------ GeoTIFF export
 async function exportTiff(bbox) {
+  try { await writeTiffFile(bbox); } catch (e) { setStatus(`Could not write the GeoTIFF: ${e.message}`, true); }
+}
+async function writeTiffFile(bbox) {
   const d = state.display;
   if (!d) return;
   const g = d.grid, v = effVar();
@@ -784,7 +829,7 @@ function areaValues(r, area) {
 // Which days/hours had no data at a location (only computed for locations marked with *).
 const missCache = new Map();
 function missingFor(r, pts, ars) {
-  const key = `${r.id}|${JSON.stringify(pts)}|${ars.length ? JSON.stringify(ars).length + JSON.stringify(ars).slice(0, 200) : ""}`;
+  const key = `${r.id}|${JSON.stringify(pts)}|${JSON.stringify(ars)}`;
   if (!missCache.has(key)) {
     // shortcut: a point missing exactly the files missing everywhere needs no extra reading
     if (pts.length === 1 && !ars.length) {
@@ -880,13 +925,12 @@ function selGeomPayload() {
 $("series-btn").addEventListener("click", async () => {
   if (!state.main || !state.sel) return;
   const btn = $("series-btn");
-  const old = btn.textContent;
   btn.disabled = true;
   try {
-    const sel = state.sel;
+    const sel = state.sel, main = state.main, interval = state.interval;
     const [pts, ars] = selGeomPayload();
-    const j = await call("series", [state.main.meta, pts, ars, state.interval], (p) => { btn.textContent = `${p.message}…`; });
-    if (state.sel !== sel) return;
+    const j = await call("series", [main.meta, pts, ars, interval], (p) => { btn.textContent = `${p.message}…`; });
+    if (state.sel !== sel || state.main !== main || state.interval !== interval) return;   // no longer what is shown
     state.series = { interval: j.interval, bins: j.bins, vals: sel.kind === "point" ? j.points[0] : j.areas[0], name: selName() };
     $("chart-wrap").classList.remove("hidden");
     drawChart();
@@ -895,7 +939,7 @@ $("series-btn").addEventListener("click", async () => {
     setStatus(e.message, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = old;
+    refreshSelection();              // restores the button's label for whatever is selected now
   }
 });
 
@@ -1035,18 +1079,54 @@ function persistSaved() {
   $("saved-state").style.color = ok ? "" : "var(--error)";
 }
 
+const validLatLon = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+const coord = (v) => (v == null || String(v).trim() === "" ? NaN : Number(v));      // Number("") would be 0
+const safeId = (id) => String(id ?? "").replace(/[^\w-]+/g, "_").slice(0, 60) || null;   // ids go into HTML attributes
+const cleanPoint = (p) => (p && validLatLon(coord(p.lat), coord(p.lon))
+  ? { ...p, id: safeId(p.id) || rid(), name: String(p.name || "Point").slice(0, 80), lat: coord(p.lat), lon: coord(p.lon) } : null);
+const cleanArea = (a) => (a && validAreaGeometry(a.geometry)
+  ? { ...a, id: safeId(a.id) || rid(), name: String(a.name || "Area").slice(0, 80), area_km2: Number.isFinite(a.area_km2) ? a.area_km2 : polygonAreaKm2(a.geometry) } : null);
+const cleanList = (list, fn) => (Array.isArray(list) ? list.map(fn).filter(Boolean) : []);
+
+/** Bring this device's copies of shared locations in line with data/locations.json: moved, renamed and
+ *  withdrawn entries follow the file. A name changed on this device is kept. Returns true if anything changed. */
+function syncShared(defaults) {
+  let changed = false;
+  for (const kind of ["points", "areas"]) {
+    const src = new Map(defaults[kind].map((x) => [x.id, x]));
+    state.saved[kind] = state.saved[kind].filter((x) => {
+      if (!x.shared) return true;
+      const d = src.get(x.id);
+      if (!d) { changed = true; return false; }
+      const before = JSON.stringify(x);
+      if (kind === "points") { x.lat = d.lat; x.lon = d.lon; } else { x.geometry = d.geometry; x.area_km2 = d.area_km2; }
+      if (x.sharedName !== undefined && x.name === x.sharedName) x.name = d.name;
+      x.sharedName = d.name;
+      if (JSON.stringify(x) !== before) changed = true;
+      return true;
+    });
+  }
+  return changed;
+}
+
 async function loadSaved() {
-  state.saved = Object.assign({ points: [], areas: [], removedDefaults: [] }, store.get(LOC_KEY, {}));
-  let defaults = { points: [], areas: [] };
-  try { defaults = await (await fetch("data/locations.json", { cache: "no-cache" })).json(); } catch (_) { /* optional */ }
+  const mine = store.get(LOC_KEY, {}) || {};
+  state.saved = { points: cleanList(mine.points, cleanPoint), areas: cleanList(mine.areas, cleanArea), removedDefaults: Array.isArray(mine.removedDefaults) ? mine.removedDefaults : [] };
+  let defaults = { points: [], areas: [] }, synced = false;
+  try {
+    const r = await fetch("data/locations.json", { cache: "no-cache" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const doc = await r.json();
+    defaults = { points: cleanList(doc.points, cleanPoint), areas: cleanList(doc.areas, cleanArea) };
+    synced = syncShared(defaults);
+  } catch (_) { /* optional: keep what this device has */ }
   const have = new Set([...state.saved.points, ...state.saved.areas].map((x) => x.id));
   const removed = new Set(state.saved.removedDefaults || []);
   let added = 0;
-  for (const p of defaults.points || []) if (!have.has(p.id) && !removed.has(p.id)) { state.saved.points.push({ ...p, shared: true }); added++; }
-  for (const a of defaults.areas || []) if (!have.has(a.id) && !removed.has(a.id)) {
-    state.saved.areas.push({ ...a, area_km2: a.area_km2 || polygonAreaKm2(a.geometry), shared: true }); added++;
+  for (const kind of ["points", "areas"]) for (const x of defaults[kind]) {
+    if (!have.has(x.id) && !removed.has(x.id)) { state.saved[kind].push({ ...x, shared: true, sharedName: x.name }); added++; }
   }
-  if (added || !store.get(LOC_KEY, null)) persistSaved();
+  if (added || synced || !store.get(LOC_KEY, null)) persistSaved();
   else $("saved-state").textContent = "· saved on this device";
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   renderSaved();
@@ -1302,8 +1382,8 @@ $("export-breakdown").addEventListener("click", async () => {
   const btn = $("export-breakdown");
   btn.disabled = true;
   try {
-    const j = await call("series", [state.main.meta, pts.map((p) => ({ lat: p.lat, lon: p.lon })), ars.map((a) => a.geometry), state.interval], (p) => { btn.textContent = `${p.message}…`; });
-    const m = state.main.meta;
+    const m = state.main.meta;         // the range may change while this runs; label the file with this one
+    const j = await call("series", [m, pts.map((p) => ({ lat: p.lat, lon: p.lon })), ars.map((a) => a.geometry), state.interval], (p) => { btn.textContent = `${p.message}…`; });
     const names = [...pts.map((p) => p.name), ...ars.map((a) => `${a.name} (area avg)`)];
     const series = [...j.points, ...j.areas];
     const lines = [`# ${m.product}`, `# ${m.label}`,
@@ -1325,7 +1405,7 @@ $("export-breakdown").addEventListener("click", async () => {
 
 // backup / share
 $("export-locs").addEventListener("click", () => {
-  const strip = (x) => { const { shared, off, ...rest } = x; return rest; };
+  const strip = (x) => { const { shared, sharedName, off, ...rest } = x; return rest; };
   const doc = { points: state.saved.points.map(strip), areas: state.saved.areas.map(strip) };
   downloadText(JSON.stringify(doc, null, 1), "locations.json", "application/json");
 });
@@ -1337,19 +1417,15 @@ $("import-locs-file").addEventListener("change", async () => {
   try {
     const doc = JSON.parse(await f.text());
     const have = new Set([...state.saved.points, ...state.saved.areas].map((x) => x.id));
+    const inFile = ((doc && doc.points) || []).length + ((doc && doc.areas) || []).length;
+    const points = cleanList(doc && doc.points, cleanPoint), areas = cleanList(doc && doc.areas, cleanArea);
+    const bad = inFile - points.length - areas.length;
     let n = 0;
-    for (const p of doc.points || []) {
-      if (!Number.isFinite(+p.lat) || !Number.isFinite(+p.lon)) continue;
-      const id = p.id && !have.has(p.id) ? p.id : rid();
-      if (p.id && have.has(p.id)) continue;
-      state.saved.points.push({ id, name: String(p.name || "Point").slice(0, 80), lat: +p.lat, lon: +p.lon }); n++;
-    }
-    for (const a of doc.areas || []) {
-      if (!a.geometry || (a.id && have.has(a.id))) continue;
-      state.saved.areas.push({ id: a.id || rid(), name: String(a.name || "Area").slice(0, 80), geometry: a.geometry, area_km2: a.area_km2 || polygonAreaKm2(a.geometry) }); n++;
-    }
+    for (const p of points) if (!have.has(p.id)) { state.saved.points.push({ id: p.id, name: p.name, lat: p.lat, lon: p.lon }); have.add(p.id); n++; }
+    for (const a of areas) if (!have.has(a.id)) { state.saved.areas.push({ id: a.id, name: a.name, geometry: a.geometry, area_km2: a.area_km2 }); have.add(a.id); n++; }
     persistSaved(); renderSaved(); refreshSavedValues();
-    setStatus(n ? `Imported ${n} location${n > 1 ? "s" : ""}.` : "Nothing new to import – those locations are already saved.");
+    const skipped = bad ? ` Skipped ${bad} without valid coordinates.` : "";
+    setStatus((n ? `Imported ${n} location${n > 1 ? "s" : ""}.` : bad ? "Nothing was imported." : "Nothing new to import – those locations are already saved.") + skipped, !n && bad > 0);
   } catch (e) {
     setStatus(`Could not read that file: ${e.message}`, true);
   }
@@ -1386,8 +1462,8 @@ $("import-pts-file").addEventListener("change", async () => {
   if (iLat < 0 || iLon < 0) { body = rows; if (rows[0].length >= 3) { iName = 0; iLat = 1; iLon = 2; } else { iName = -1; iLat = 0; iLon = 1; } }
   let added = 0;
   for (const r of body) {
-    const lat = Number(r[iLat]), lon = Number(r[iLon]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
+    const lat = coord(r[iLat]), lon = coord(r[iLon]);
+    if (!validLatLon(lat, lon)) continue;
     state.saved.points.push({ id: rid(), name: (iName >= 0 && r[iName]) || `Point ${state.saved.points.length + 1}`, lat, lon });
     added++;
   }
@@ -1476,6 +1552,7 @@ $("search").addEventListener("submit", async (ev) => {
     let lat = Number(m[1]), lon = Number(m[2]);
     if (Math.abs(lat) > 90 && Math.abs(lon) <= 90) [lat, lon] = [lon, lat];
     ul.classList.add("hidden");
+    if (!validLatLon(lat, lon)) return setStatus("Those coordinates are out of range. Enter latitude, longitude in decimal degrees.", true);
     map.setView([lat, lon], Math.max(map.getZoom(), 10));
     collapseSheetForMap();
     return selectPoint(lat, lon);
@@ -1540,17 +1617,18 @@ window.addEventListener("resize", () => map.invalidateSize());
     $("auto-refresh").value = String(prefs.autoRefresh || 0);
     setAutoRefresh(Number(prefs.autoRefresh || 0));
     applyBoundaryUi();
-    loadSaved();
+    loadSaved().catch((e) => setStatus(`Could not load saved locations: ${e.message}`, true));
 
     setStatus("Checking latest data…");
     const src = prefs.source === "mrms" ? "mrms" : "stage4";
     setSource(src);
-    const pp = prefs.preset || {};
-    if (src === "stage4") { await refreshS4Latest(); applyPreset("stage4", pp.stage4 || "7"); }
-    else { await refreshMrmsLatest(); applyPreset("mrms", pp.mrms || "24"); }
+    const pp = prefs.preset || {}, seq = pickSeq;
+    if (src === "stage4") await refreshS4Latest(); else await refreshMrmsLatest();
+    const untouched = seq === pickSeq;                 // false if a preset was clicked during startup: that one loads instead
+    if (untouched) applyPreset(src, src === "stage4" ? pp.stage4 || "7" : pp.mrms || "24");
     if (src === "mrms") refreshS4Latest().then(() => s4Preset(pp.stage4 || "7")).catch(() => {});
     else refreshMrmsLatest().catch(() => {});
-    await load();
+    if (untouched && state.source === src) await load();
   } catch (e) {
     setStatus(`Startup failed: ${e.message}`, true);
   }

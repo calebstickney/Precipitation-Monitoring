@@ -1,6 +1,6 @@
 // Polygon import for saved areas: zipped shapefile (.shp/.dbf/.prj, any projection via proj4js) or GeoJSON.
-import { unzip } from "./decoders.js?v=7";
-import { polygonAreaKm2 } from "./grid.js?v=7";
+import { unzip } from "./decoders.js?v=8";
+import { polygonAreaKm2, validAreaGeometry } from "./grid.js?v=8";
 
 const PROJ4_URL = "https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.11.0/proj4.js";
 let proj4Promise = null;
@@ -65,7 +65,7 @@ function readDbfNames(u8) {
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     const nrec = dv.getUint32(4, true), hlen = dv.getUint16(8, true), rlen = dv.getUint16(10, true);
     const fields = [];
-    for (let off = 32; u8[off] !== 0x0d; off += 32) {
+    for (let off = 32; off + 32 <= u8.length && u8[off] !== 0x0d; off += 32) {
       let name = "";
       for (let i = 0; i < 11 && u8[off + i]; i++) name += String.fromCharCode(u8[off + i]);
       fields.push({ name, type: String.fromCharCode(u8[off + 11]), len: u8[off + 16] });
@@ -158,6 +158,8 @@ export async function importAreas(files) {
   }
   if (!feats.length) throw new Error("No polygons found. Use a zipped shapefile (.shp + .prj + .dbf) or a GeoJSON file.");
   if (feats.length > 200) throw new Error(`${feats.length} polygons found – import at most 200 at a time.`);
+  const bad = feats.find(([, g]) => !validAreaGeometry(g));
+  if (bad) throw new Error(`"${bad[0]}" doesn't have valid longitude/latitude coordinates. Export GeoJSON as WGS 84 (EPSG:4326), or zip the whole shapefile including its .prj.`);
   return feats.map(([name, g]) => {
     const geometry = simplify(g);
     return { id: Math.random().toString(36).slice(2, 12), name: name.slice(0, 80), geometry, area_km2: polygonAreaKm2(geometry) };
