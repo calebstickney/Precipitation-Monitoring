@@ -3,10 +3,10 @@
 import {
   cellIndex, gridBounds, legendFor, colorOf, autoScale, autoDepScale, areaStats, areaMask,
   labelPoint, polygonAreaKm2, geoTagsFor, colRow, VAR_LABELS, areaHasPartial, validAreaGeometry,
-} from "./grid.js?v=8";
-import { writeGeoTiff } from "./decoders.js?v=8";
-import { importAreas } from "./shapes.js?v=8";
-import { makeBins, intervalsFor, defaultInterval, INTERVAL_LABELS } from "./bins.js?v=8";
+} from "./grid.js?v=9";
+import { writeGeoTiff } from "./decoders.js?v=9";
+import { importAreas } from "./shapes.js?v=9";
+import { makeBins, intervalsFor, defaultInterval, INTERVAL_LABELS } from "./bins.js?v=9";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (t) => new Promise((r) => setTimeout(r, t));
@@ -15,7 +15,7 @@ const rid = () => Math.random().toString(36).slice(2, 12);
 const HOUR = 3600000, DAY = 86400000;
 
 // ------------------------------------------------------------------ worker RPC
-const worker = new Worker(new URL("./worker.js?v=8", import.meta.url), { type: "module" });
+const worker = new Worker(new URL("./worker.js?v=9", import.meta.url), { type: "module" });
 const pending = new Map();
 let callSeq = 0;
 worker.onmessage = (ev) => {
@@ -749,8 +749,8 @@ map.on("mousemove", (ev) => {
   if (!state.display || hoverRaf) return;
   hoverRaf = requestAnimationFrame(() => {
     hoverRaf = 0;
-    const d = state.display, v = effVar();
-    const k = cellIndex(d.grid, ev.latlng.lat, ev.latlng.lng);
+    const d = state.display, v = effVar(), ll = ev.latlng.wrap();
+    const k = cellIndex(d.grid, ll.lat, ll.lng);
     const x = valueAt(d, v, k);
     hover.textContent = x == null ? "no data" : `${fmtVal(x, v)}${partialAt(d, k) ? " * some data missing" : ""}`;
     hover.style.left = `${ev.originalEvent.clientX + 14}px`;
@@ -764,8 +764,11 @@ map.on("movestart", () => hover.classList.add("hidden"));
 // ------------------------------------------------------------------ map clicks
 map.on("click", (ev) => {
   if (state.drawing) return drawClick(ev.latlng);
-  if (ev.originalEvent && ev.originalEvent.shiftKey) return addPoint(ev.latlng.lat, ev.latlng.lng, "");
-  selectPoint(ev.latlng.lat, ev.latlng.lng);
+  // Leaflet does not wrap event positions: a click on a copy of the world can be at lon -440, which
+  // would sample no data and make a saved point invalid on the next visit
+  const ll = ev.latlng.wrap();
+  if (ev.originalEvent && ev.originalEvent.shiftKey) return addPoint(ll.lat, ll.lng, "");
+  selectPoint(ll.lat, ll.lng);
 });
 map.on("dblclick", () => { if (state.drawing) finishDraw(); });
 document.addEventListener("keydown", (ev) => {
@@ -891,7 +894,7 @@ function refreshSelection() {
     missingFor(d, ...payload).then(([list]) => {
       if (state.sel !== sel || !$("sel-missing")) return;
       $("sel-missing").textContent = `Total includes only the data available. No data for: ${listText(list) || "part of the period"}`;
-    }).catch((e) => { if ($("sel-missing")) $("sel-missing").textContent = `Some data missing (${e.message})`; });
+    }).catch((e) => { if (state.sel === sel && $("sel-missing")) $("sel-missing").textContent = `Some data missing (${e.message})`; });
   }
   if (!state.main) { $("series-btn").classList.add("hidden"); return; }
   $("series-btn").classList.remove("hidden");
@@ -1464,7 +1467,7 @@ $("import-pts-file").addEventListener("change", async () => {
   for (const r of body) {
     const lat = coord(r[iLat]), lon = coord(r[iLon]);
     if (!validLatLon(lat, lon)) continue;
-    state.saved.points.push({ id: rid(), name: (iName >= 0 && r[iName]) || `Point ${state.saved.points.length + 1}`, lat, lon });
+    state.saved.points.push({ id: rid(), name: String((iName >= 0 && r[iName]) || `Point ${state.saved.points.length + 1}`).slice(0, 80), lat, lon });
     added++;
   }
   if (!added) return setStatus("No valid rows found. Expected columns: name, lat, lon (decimal degrees).", true);
@@ -1531,7 +1534,8 @@ function finishDraw() {
   const pts = d.pts.slice();
   cancelDraw();
   if (pts.length < 3) return setStatus("An area needs at least 3 corners.", true);
-  const ring = pts.map((p) => [p.lng, p.lat]);
+  const shift = 360 * Math.round(pts[0].lng / 360);         // drawn on a copy of the world: move it back
+  const ring = pts.map((p) => [p.lng - shift, p.lat]);
   ring.push(ring[0]);
   const geometry = { type: "Polygon", coordinates: [ring] };
   const area = { id: rid(), name: `Area ${state.saved.areas.length + 1}`, geometry, area_km2: polygonAreaKm2(geometry) };
@@ -1542,8 +1546,10 @@ $("draw-area").addEventListener("click", startDraw);
 $("draw-finish").addEventListener("click", finishDraw);
 
 // ------------------------------------------------------------------ search
+let searchSeq = 0;
 $("search").addEventListener("submit", async (ev) => {
   ev.preventDefault();
+  const seq = ++searchSeq;
   const q = $("search-input").value.trim();
   const ul = $("search-results");
   if (!q) return;
@@ -1562,7 +1568,10 @@ $("search").addEventListener("submit", async (ev) => {
   try {
     const url = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates" +
       `?SingleLine=${encodeURIComponent(q)}&f=json&maxLocations=6&outFields=Addr_type&forStorage=false`;
-    const j = await (await fetch(url)).json();
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    if (seq !== searchSeq) return;
     const seen = new Set();
     const results = (j.candidates || []).filter((c) => !seen.has(c.address) && seen.add(c.address)).map((c) => ({
       name: c.address, lat: c.location.y, lon: c.location.x, type: (c.attributes || {}).Addr_type || "",
@@ -1579,6 +1588,7 @@ $("search").addEventListener("submit", async (ev) => {
       selectPoint(r.lat, r.lon, { label: r.name });
     }));
   } catch (e) {
+    if (seq !== searchSeq) return;
     ul.innerHTML = `<li class="muted">Search failed: ${esc(e.message)}</li>`;
   }
 });
